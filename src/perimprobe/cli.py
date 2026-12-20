@@ -16,7 +16,7 @@ def _add_common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--output", "-o", help="Write JSON report to this path")
     p.add_argument("--markdown", "-m", help="Write Markdown report to this path")
     p.add_argument("--llm", action="store_true", help="Add optional LLM triage notes")
-    p.add_argument("--llm-timeout", type=int, default=120, help="LLM triage timeout in seconds")
+    p.add_argument("--llm-timeout", type=int, default=300, help="LLM triage timeout in seconds")
 
 
 def _emit(report: dict, args: argparse.Namespace) -> int:
@@ -55,7 +55,19 @@ def _emit(report: dict, args: argparse.Namespace) -> int:
     return 0
 
 
+def _read_hosts_file(path: str) -> list[str]:
+    out = []
+    for line in Path(path).read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            out.append(line)
+    return out
+
+
 def cmd_recon(args: argparse.Namespace) -> int:
+    extra_hosts = []
+    if args.hosts:
+        extra_hosts = _read_hosts_file(args.hosts)
     recon = run_recon(
         args.domain,
         use_tools=not args.no_tools,
@@ -63,6 +75,12 @@ def cmd_recon(args: argparse.Namespace) -> int:
         threads=args.threads,
         max_hosts=args.max_hosts,
         enrich=not args.no_enrich,
+        extra_hosts=extra_hosts,
+        crawl=not args.no_crawl,
+        crawl_hosts=args.crawl_hosts,
+        nuclei=args.nuclei,
+        port_scan=args.port_scan,
+        dirsearch=args.dirsearch,
     )
     recon["live_hosts"] = rank_hosts(recon.get("live_hosts", []))
     report = build_report(args.domain, recon)
@@ -110,6 +128,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("domain")
     p.add_argument("--no-tools", action="store_true", help="Skip optional external tools (subfinder, gau, etc.)")
     p.add_argument("--no-enrich", action="store_true", help="Skip JS/link/secret enrichment")
+    p.add_argument("--no-crawl", action="store_true", help="Skip katana crawling of live hosts")
+    p.add_argument("--crawl-hosts", type=int, default=5, help="Max live hosts to crawl with katana")
+    p.add_argument("--hosts", help="File with extra subdomains/hosts to include (one per line)")
+    p.add_argument("--nuclei", action="store_true", help="Run nuclei (medium+ severity) against live hosts; needs nuclei-templates")
+    p.add_argument("--port-scan", action="store_true", help="Run naabu top-100 port scan on resolved IPs")
+    p.add_argument("--dirsearch", action="store_true", help="Run dirsearch against the top 2 live hosts")
     p.add_argument("--max-hosts", type=int, default=250)
     p.add_argument("--threads", type=int, default=DEFAULT_THREADS)
     p.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)

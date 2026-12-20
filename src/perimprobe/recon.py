@@ -55,16 +55,16 @@ SECRET_PATTERNS = [
     ("generic_secret", re.compile(
         r"(?i)\b(api[_-]?key|apikey|secret|token|password|passwd|access[_-]?key|"
         r"client[_-]?secret|auth[_-]?token|private[_-]?key)\b\s*[:=]\s*"
-        r"(?:[\"'][^\"']{8,}[\"']|[^\s,;\"']{8,})"
+        r"(?:[\"'`][^\"'`]{8,}[\"'`]|[^\s,;\"'`(){}\[\]:]{8,})"
     )),
 ]
 
 ENDPOINT_RE = re.compile(
-    r"[\"']((?:https?://[^\"'\s]+)?/(?:api|v\d+|rest|graphql|gql|auth|oauth|sso|"
+    r"[\"'`]((?:https?://[^\"'`\s]+)?/(?:api|v\d+|rest|graphql|gql|auth|oauth|sso|"
     r"admin|internal|user|users|account|accounts|billing|payment|payments|"
     r"upload|uploads|files|file|search|query|webhook|webhooks|ws|socket|sse|"
     r"login|logout|register|signup|password|reset|session|token|config|env|"
-    r"health|status|metrics|debug|trace|actuator|swagger|openapi|docs)[^\"'\s]*)[\"']",
+    r"health|status|metrics|debug|trace|actuator|swagger|openapi|docs)[^\"'`\s]*)[\"'`]",
     re.I,
 )
 
@@ -224,10 +224,75 @@ def _urls_to_hosts(urls: Iterable[str], domain: str) -> set[str]:
     return hosts
 
 
-def discover_subdomains(domain: str, *, use_tools: bool = True, include_common: bool = True) -> dict:
+INTERESTING_PATH_RE = re.compile(
+    r"^/(?:api|v\d+|rest|graphql|gql|auth|oauth|sso|admin|internal|user|users|"
+    r"account|accounts|billing|payment|payments|upload|uploads|files|file|"
+    r"search|query|webhook|webhooks|ws|socket|sse|login|logout|register|"
+    r"signup|password|reset|session|token|config|env|health|status|metrics|"
+    r"debug|trace|actuator|swagger|openapi|docs|console|dashboard|portal|"
+    r"manage|manager|export|import|backup|report|reports|xml|json|soap|rpc)[^\s?#]*",
+    re.I,
+)
+
+
+def _interesting_path(url: str) -> str:
+    try:
+        parsed = urllib.parse.urlparse(url if "://" in url else f"https://{url}")
+    except Exception:
+        return ""
+    path = parsed.path or "/"
+    if INTERESTING_PATH_RE.match(path):
+        return (parsed.path + (("?" + parsed.query) if parsed.query else ""))[:300]
+    return ""
+
+
+def mine_urls(urls: Iterable[str], *, max_urls: int = 5000) -> dict:
+    params: dict[str, list[str]] = {}
+    endpoints: set[str] = set()
+    kept = 0
+    for raw in urls:
+        if kept >= max_urls:
+            break
+        url = raw.strip()
+        if not url:
+            continue
+        kept += 1
+        if "://" not in url:
+            url = "https://" + url
+        url = urllib.parse.urldefrag(url).url
+        try:
+            parsed = urllib.parse.urlparse(url)
+        except Exception:
+            continue
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            continue
+        path = _interesting_path(url)
+        if path:
+            endpoints.add(path)
+        try:
+            pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        except Exception:
+            pairs = []
+        for key, _value in pairs:
+            key = key.strip()[:100]
+            if not key:
+                continue
+            bucket = params.setdefault(key, [])
+            if len(bucket) < 3:
+                bucket.append(url[:300])
+    return {
+        "params": {k: sorted(set(v)) for k, v in sorted(params.items())},
+        "endpoints": sorted(endpoints)[:500],
+        "urls_seen": kept,
+    }
+
+
+def discover_subdomains(domain: str, *, use_tools: bool = True, include_common: bool = True,
+                        extra_hosts: Iterable[str] | None = None) -> dict:
     domain = domain.lower().strip().rstrip(".")
     subs = {domain}
     sources: dict[str, int] = {}
+    historical: list[str] = []
 
     crt = _crtsh(domain)
     if crt:
@@ -257,13 +322,25 @@ def discover_subdomains(domain: str, *, use_tools: bool = True, include_common: 
                 subs.update(found)
                 sources["sublist3r"] = len(found)
         if _which("gau"):
-            found = _urls_to_hosts(_run(["gau", domain], timeout=120), domain)
+            urls = _run(["gau", domain], timeout=180)
+            found = _urls_to_hosts(urls, domain)
             subs.update(found)
             sources["gau"] = len(found)
+            historical.extend(urls)
         if _which("waybackurls"):
-            found = _urls_to_hosts(_run(["waybackurls", domain], timeout=120), domain)
+            urls = _run(["waybackurls", domain], timeout=180)
+            found = _urls_to_hosts(urls, domain)
             subs.update(found)
             sources["waybackurls"] = len(found)
+            historical.extend(urls)
+
+    if extra_hosts:
+        extra = {h.lower().strip().lstrip("*.") for h in extra_hosts if h.strip()}
+        extra = {h for h in extra if h == domain or h.endswith("." + domain)}
+        before = len(subs)
+        subs.update(extra)
+        if extra:
+            sources["hosts_file"] = len(subs) - before
 
     common = {f"{name}.{domain}" for name in COMMON_SUBDOMAINS}
     before = len(subs)
@@ -271,11 +348,68 @@ def discover_subdomains(domain: str, *, use_tools: bool = True, include_common: 
     if include_common:
         sources["common_wordlist"] = len(subs) - before
 
-    return {"domain": domain, "subdomains": sorted(subs), "sources": sources}
+    deduped = list(dict.fromkeys(historical))[:5000]
+    return {
+        "domain": domain,
+        "subdomains": sorted(subs),
+        "sources": sources,
+        "historical_urls": deduped,
+    }
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _resolv_conf_nameservers() -> list[str]:
+    servers = []
+    try:
+        for line in open("/etc/resolv.conf"):
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] == "nameserver":
+                servers.append(parts[1])
+    except OSError:
+        pass
+    return servers[:3]
+
+
+def _dnsx_resolve(hosts: list[str], *, timeout: int = 60) -> dict[str, list[str]] | None:
+    if not _which("dnsx") or len(hosts) < 20:
+        return None
+    fd, list_path = tempfile.mkstemp(prefix="perimprobe-dnsx-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(hosts))
+        cmd = ["dnsx", "-l", list_path, "-a", "-resp", "-silent", "-retry", "1"]
+        for server in _resolv_conf_nameservers():
+            cmd += ["-r", server]
+        lines = _run(cmd, timeout=timeout)
+    finally:
+        try:
+            os.unlink(list_path)
+        except OSError:
+            pass
+    resolved: dict[str, list[str]] = {}
+    for line in lines:
+        line = ANSI_RE.sub("", line).strip()
+        m = re.match(r"^([A-Za-z0-9._-]+)\s+\[[A-Za-z]+\]\s+\[([^\]]+)\]", line)
+        if not m:
+            continue
+        host = m.group(1).lower().rstrip(".")
+        ips = sorted({ip.strip() for ip in m.group(2).split(",") if ip.strip()})
+        if ips:
+            resolved.setdefault(host, []).extend(ips)
+    if not resolved:
+        return None
+    return {h: sorted(set(ips)) for h, ips in resolved.items()}
 
 
 def resolve_hosts(hosts: Iterable[str], *, threads: int = DEFAULT_THREADS) -> dict[str, list[str]]:
     hosts = list(dict.fromkeys(hosts))
+
+    fast = _dnsx_resolve(hosts)
+    if fast is not None:
+        return fast
+
     resolved: dict[str, list[str]] = {}
 
     def one(host: str):
@@ -544,7 +678,14 @@ def analyze_js(urls: Iterable[str], *, timeout: int = DEFAULT_TIMEOUT, max_bytes
         aggregate["secrets"].extend(part["secrets"])
         aggregate["files"].append({"url": url, "bytes": len(r.content or b"")})
     aggregate["endpoints"] = sorted(aggregate["endpoints"])[:300]
-    aggregate["secrets"] = aggregate["secrets"][:150]
+    seen = set()
+    deduped = []
+    for s in aggregate["secrets"]:
+        key = (s.get("type"), s.get("match"))
+        if key not in seen:
+            seen.add(key)
+            deduped.append(s)
+    aggregate["secrets"] = deduped[:150]
     return aggregate
 
 
@@ -583,6 +724,160 @@ def enrich_live_hosts(live: list[dict], *, timeout: int = DEFAULT_TIMEOUT, max_j
         return list(ex.map(one, live))
 
 
+def _katana_urls(base_url: str, *, timeout: int = 60) -> list[str]:
+    if not _which("katana"):
+        return []
+    return _run(
+        ["katana", "-u", base_url, "-d", "2", "-silent", "-timeout", "10",
+         "-c", "10", "-jc"],
+        timeout=timeout,
+    )[:500]
+
+
+def _url_in_domain(url: str, domain: str) -> bool:
+    try:
+        host = urllib.parse.urlparse(url if "://" in url else f"https://{url}").hostname or ""
+    except Exception:
+        return False
+    host = host.lower()
+    return host == domain or host.endswith("." + domain)
+
+
+def crawl_live_hosts(live: list[dict], domain: str, *, max_hosts: int = 5,
+                     timeout: int = DEFAULT_TIMEOUT,
+                     threads: int = DEFAULT_THREADS) -> list[dict]:
+    targets = [h for h in live if h.get("urls")][:max_hosts]
+
+    def one(item: dict) -> dict:
+        base = item["urls"][0]
+        origin = _origin(base.get("final_url") or base.get("url") or "")
+        if not origin:
+            return item
+        raw = _katana_urls(origin)
+        same = [u for u in raw if _url_in_domain(u, domain)]
+        item["crawl_url_count"] = len(same)
+        js_urls = [u for u in same if _is_js(u)]
+        endpoints = sorted({_interesting_path(u) for u in same} - {""})
+        params: dict[str, list[str]] = {}
+        for u in same[:2000]:
+            try:
+                parsed = urllib.parse.urlparse(u)
+            except Exception:
+                continue
+            for key, _value in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+                key = key.strip()[:100]
+                if key:
+                    params.setdefault(key, u[:300])
+        item["crawl_endpoints"] = endpoints[:200]
+        if params:
+            item["crawl_params"] = {k: sorted(set(v)) for k, v in sorted(params.items())}
+        if js_urls:
+            js = analyze_js(js_urls[:25], timeout=timeout)
+            item["endpoints"] = sorted(set(item.get("endpoints", [])) | set(js["endpoints"]) | set(endpoints))[:300]
+            item["secrets"] = (item.get("secrets", []) + js["secrets"])[:150]
+            item["js_files"] = (item.get("js_files", []) + js["files"])[:50]
+        else:
+            item["endpoints"] = sorted(set(item.get("endpoints", [])) | set(endpoints))[:300]
+        return item
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(threads, 4)) as ex:
+        enriched = list(ex.map(one, targets))
+    idx = {id(h): h for h in enriched}
+    return [idx.get(id(h), h) for h in live]
+
+
+def run_nuclei(urls: list[str], *, timeout: int = 600) -> dict:
+    if not _which("nuclei"):
+        return {"ok": False, "error": "nuclei not installed"}
+    if not os.path.isdir(os.path.expanduser("~/nuclei-templates")):
+        return {"ok": False, "error": "nuclei templates missing; run `nuclei -update-templates` first"}
+    fd, list_path = tempfile.mkstemp(prefix="perimprobe-nuclei-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(urls[:100]))
+        lines = _run(
+            ["nuclei", "-l", list_path, "-severity", "critical,high,medium",
+             "-jsonl", "-silent", "-c", "25", "-timeout", "10", "-duc"],
+            timeout=timeout,
+        )
+    finally:
+        try:
+            os.unlink(list_path)
+        except OSError:
+            pass
+    findings = []
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        info = d.get("info") or {}
+        findings.append({
+            "template": d.get("template-id", ""),
+            "name": info.get("name", ""),
+            "severity": info.get("severity", ""),
+            "type": d.get("type", ""),
+            "matched_at": d.get("matched-at", ""),
+            "host": d.get("host", ""),
+        })
+    return {"ok": True, "count": len(findings), "findings": findings[:300]}
+
+
+def run_port_scan(resolved: dict[str, list[str]], *, top_ports: int = 100,
+                  timeout: int = 300) -> dict[str, list[int]]:
+    if not _which("naabu"):
+        return {}
+    ips = sorted({ip for host_ips in resolved.values() for ip in host_ips})[:50]
+    if not ips:
+        return {}
+    lines = _run(
+        ["naabu", "-host", ",".join(ips), "-top-ports", str(top_ports), "-silent"],
+        timeout=timeout,
+    )
+    open_ports: dict[str, list[int]] = {}
+    for line in lines:
+        m = re.match(r"^([0-9a-fA-F.:]+):(\d+)$", line.strip())
+        if m:
+            open_ports.setdefault(m.group(1), []).append(int(m.group(2)))
+    return {ip: sorted(set(ports)) for ip, ports in open_ports.items()}
+
+
+def run_dirsearch(url: str, *, timeout: int = 150) -> list[dict]:
+    root = os.path.expanduser("~/tools/dirsearch")
+    script = os.path.join(root, "dirsearch.py")
+    venv_python = os.path.join(root, ".venv", "bin", "python")
+    if not os.path.exists(script):
+        return []
+    py = venv_python if os.path.exists(venv_python) else sys.executable
+    fd, out_path = tempfile.mkstemp(prefix="perimprobe-dirsearch-", suffix=".json")
+    os.close(fd)
+    try:
+        subprocess.run(
+            [py, script, "-u", url, "-q", "-O", "json",
+             "-o", out_path, "-e", "php,asp,aspx,jsp,json,xml,html,js",
+             "--timeout=8", "-t", "10"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
+        )
+        try:
+            data = json.loads(open(out_path, encoding="utf-8", errors="ignore").read())
+        except Exception:
+            return []
+        results = data.get("results", []) if isinstance(data, dict) else []
+        out = []
+        for r in results[:200]:
+            if isinstance(r, dict) and r.get("url"):
+                out.append({"url": r.get("url"), "status": r.get("status"),
+                            "content_length": r.get("content_length")})
+        return out
+    except Exception:
+        return []
+    finally:
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+
+
 def _host_priority(host: str, domain: str) -> tuple[int, int, str]:
     if host == domain:
         return (0, 0, host)
@@ -594,15 +889,57 @@ def _host_priority(host: str, domain: str) -> tuple[int, int, str]:
 
 
 def run_recon(domain: str, *, use_tools: bool = True, timeout: int = DEFAULT_TIMEOUT,
-              threads: int = DEFAULT_THREADS, max_hosts: int = 250, enrich: bool = True) -> dict:
-    enum = discover_subdomains(domain, use_tools=use_tools)
+              threads: int = DEFAULT_THREADS, max_hosts: int = 250, enrich: bool = True,
+              extra_hosts: Iterable[str] | None = None, crawl: bool = True,
+              crawl_hosts: int = 5, nuclei: bool = False, port_scan: bool = False,
+              dirsearch: bool = False) -> dict:
+    enum = discover_subdomains(domain, use_tools=use_tools, extra_hosts=extra_hosts)
+    mining = mine_urls(enum.get("historical_urls", []))
     hosts = sorted(enum["subdomains"], key=lambda h: _host_priority(h, domain))[:max_hosts]
     resolved = resolve_hosts(hosts, threads=threads)
     resolvable = sorted(resolved)
     live = probe_hosts(resolvable, timeout=timeout, threads=threads)
     live = [h for h in live if h.get("urls")]
+    for h in live:
+        h["ips"] = resolved.get(h.get("host", ""), [])
     if enrich:
         live = enrich_live_hosts(live, timeout=timeout, threads=threads)
+    if crawl:
+        live = crawl_live_hosts(live, domain, max_hosts=crawl_hosts, timeout=timeout, threads=threads)
+
+    findings: dict = {
+        "mining": {
+            "urls_seen": mining["urls_seen"],
+            "params": mining["params"],
+            "historical_endpoints": mining["endpoints"],
+        },
+    }
+
+    if port_scan:
+        open_ports = run_port_scan(resolved)
+        if open_ports:
+            for h in live:
+                ports = sorted({p for ip in h.get("ips", []) for p in open_ports.get(ip, [])})
+                if ports:
+                    h["open_ports"] = ports
+            findings["port_scan"] = {"hosts_scanned": min(50, len({ip for v in resolved.values() for ip in v})),
+                                     "open": sum(len(v) for v in open_ports.values())}
+
+    if nuclei:
+        urls = [u["url"] for h in live[:25] for u in (h.get("urls") or [])[:1]]
+        findings["nuclei"] = run_nuclei(urls)
+
+    if dirsearch:
+        hits = []
+        for h in live[:2]:
+            base = (h.get("urls") or [{}])[0].get("url")
+            if not base:
+                continue
+            for r in run_dirsearch(base):
+                hits.append({"host": h.get("host"), **r})
+        if hits:
+            findings["dirsearch"] = {"count": len(hits), "hits": hits[:200]}
+
     dns = dns_records(domain)
     return {
         "domain": domain,
@@ -611,4 +948,5 @@ def run_recon(domain: str, *, use_tools: bool = True, timeout: int = DEFAULT_TIM
         "dns": dns,
         "resolved_count": len(resolved),
         "live_hosts": live,
+        "findings": findings,
     }

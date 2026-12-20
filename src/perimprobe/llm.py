@@ -15,7 +15,7 @@ def _model() -> str:
     return os.environ.get("PERIMPROBE_LLM_MODEL", "huihui-ai_qwen3-coder-next-abliterated")
 
 
-def triage_report(report: dict, *, timeout: int = 120) -> dict[str, Any]:
+def triage_report(report: dict, *, timeout: int = 300) -> dict[str, Any]:
     summary = report.get("summary", {})
     top = report.get("hosts", [])[:15]
     compact_hosts = []

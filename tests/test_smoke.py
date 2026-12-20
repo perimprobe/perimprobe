@@ -1,6 +1,6 @@
 from perimprobe.analyze import rank_hosts, score_host
 from perimprobe.cli import _normalize_argv
-from perimprobe.recon import analyze_text, extract_links
+from perimprobe.recon import analyze_text, extract_links, mine_urls
 from perimprobe.report import to_markdown
 
 
@@ -72,3 +72,36 @@ def test_markdown_includes_llm_triage():
     md = to_markdown(report)
     assert "## LLM triage" in md
     assert "test triage note" in md
+
+
+def test_mine_urls_extracts_params_and_endpoints():
+    urls = [
+        "http://example.com/api/v1/users?id=1&debug=true",
+        "http://example.com/search?q=test&page=2",
+        "http://example.com/static/logo.png",
+        "http://example.com/login?next=/admin",
+    ]
+    out = mine_urls(urls)
+    assert "id" in out["params"]
+    assert "q" in out["params"]
+    assert any("/api/v1/users" in ep for ep in out["endpoints"])
+    assert out["urls_seen"] == 4
+
+
+def test_markdown_includes_url_mining_and_nuclei():
+    report = {
+        "domain": "example.com",
+        "generated_at": "2026-12-20T00:00:00+00:00",
+        "summary": {},
+        "hosts": [],
+        "findings": {
+            "mining": {"urls_seen": 10, "params": {"id": ["http://x/?id=1"]},
+                       "historical_endpoints": ["/api/v1/users"]},
+            "nuclei": {"findings": [{"severity": "high", "template": "t1",
+                                     "name": "Test finding", "matched_at": "http://x/"}]},
+        },
+    }
+    md = to_markdown(report)
+    assert "## URL mining" in md
+    assert "## Nuclei findings" in md
+    assert "Test finding" in md

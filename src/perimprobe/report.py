@@ -27,6 +27,7 @@ def build_report(domain: str, recon: dict) -> dict:
         "enum": recon.get("enum", {}),
         "dns": recon.get("dns", {}),
         "hosts": recon.get("live_hosts", []),
+        "findings": recon.get("findings", {}),
     }
 
 
@@ -97,6 +98,69 @@ def to_markdown(report: dict) -> str:
         lines += ["", "## Endpoints", "", "| Host | Endpoint |", "|---|---|"]
         for e in endpoints[:200]:
             lines.append(f"| {_md_escape(e.get('host',''))} | {_md_escape(e.get('endpoint',''))} |")
+    findings = report.get("findings") or {}
+    mining = findings.get("mining") or {}
+    params = mining.get("params") or {}
+    hist_eps = mining.get("historical_endpoints") or []
+    nuclei = findings.get("nuclei") or {}
+    dirsearch = findings.get("dirsearch") or {}
+    port_scan = findings.get("port_scan") or {}
+
+    lines += ["", "## URL mining", ""]
+    lines.append(f"- Historical URLs analyzed: {mining.get('urls_seen', 0)}")
+    lines.append(f"- Unique query parameters: {len(params)}")
+    lines.append(f"- Historical interesting endpoints: {len(hist_eps)}")
+    if params:
+        lines += ["", "| Parameter | Example URLs |", "|---|---|"]
+        for name, examples in list(params.items())[:60]:
+            lines.append(f"| {_md_escape(name)} | {_md_escape('; '.join(examples[:2]))} |")
+    if hist_eps:
+        lines += ["", "### Historical endpoints (top 100)", ""]
+        for ep in hist_eps[:100]:
+            lines.append(f"- `{_md_escape(ep)}`")
+
+    open_port_hosts = [h for h in report.get("hosts", []) if h.get("open_ports")]
+    if open_port_hosts:
+        lines += ["", "## Open ports (naabu top-100)", "", "| Host | IPs | Ports |", "|---|---|---|"]
+        for h in open_port_hosts[:50]:
+            lines.append(
+                "| {host} | {ips} | {ports} |".format(
+                    host=_md_escape(h.get("host", "")),
+                    ips=_md_escape(", ".join(h.get("ips", []))),
+                    ports=_md_escape(", ".join(str(p) for p in h.get("open_ports", []))),
+                )
+            )
+    elif port_scan:
+        lines += ["", "## Port scan", "", f"Scanned {port_scan.get('hosts_scanned', 0)} IPs, {port_scan.get('open', 0)} open ports found."]
+
+    nuclei_findings = nuclei.get("findings") or []
+    if nuclei_findings:
+        lines += ["", "## Nuclei findings", "", "| Severity | Template | Name | Matched at |", "|---|---|---|---|"]
+        for f in nuclei_findings[:100]:
+            lines.append(
+                "| {sev} | {tpl} | {name} | {at} |".format(
+                    sev=_md_escape(f.get("severity", "")),
+                    tpl=_md_escape(f.get("template", "")),
+                    name=_md_escape(f.get("name", "")),
+                    at=_md_escape(f.get("matched_at", "")),
+                )
+            )
+    elif nuclei:
+        lines += ["", "## Nuclei", "", f"Nuclei scan did not complete: {nuclei.get('error', 'no findings')}"]
+
+    dir_hits = dirsearch.get("hits") or []
+    if dir_hits:
+        lines += ["", "## Dirsearch hits", "", "| Host | URL | Status | Size |", "|---|---|---:|---:|"]
+        for h in dir_hits[:100]:
+            lines.append(
+                "| {host} | {url} | {status} | {size} |".format(
+                    host=_md_escape(h.get("host", "")),
+                    url=_md_escape(h.get("url", "")),
+                    status=h.get("status", ""),
+                    size=h.get("content_length", ""),
+                )
+            )
+
     triage = report.get("llm_triage")
     if triage:
         lines += ["", "## LLM triage", ""]
