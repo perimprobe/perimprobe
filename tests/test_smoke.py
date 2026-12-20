@@ -1,6 +1,6 @@
 from perimprobe.analyze import rank_hosts, score_host
 from perimprobe.cli import _normalize_argv
-from perimprobe.recon import analyze_text, extract_links, mine_urls
+from perimprobe.recon import _in_scope, analyze_text, extract_links, mine_urls
 from perimprobe.report import to_markdown
 
 
@@ -105,3 +105,14 @@ def test_markdown_includes_url_mining_and_nuclei():
     assert "## URL mining" in md
     assert "## Nuclei findings" in md
     assert "Test finding" in md
+
+
+def test_in_scope_suffix_matching():
+    scopes = ["example.com", "api.partner.org"]
+    assert _in_scope("example.com", scopes)
+    assert _in_scope("api.example.com", scopes)
+    assert _in_scope("a.b.example.com", scopes)
+    assert _in_scope("api.partner.org", scopes)
+    assert not _in_scope("evil-example.com", scopes)
+    assert not _in_scope("example.com.evil.org", scopes)
+    assert not _in_scope("other.org", scopes)

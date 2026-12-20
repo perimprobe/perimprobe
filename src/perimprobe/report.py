@@ -75,19 +75,24 @@ def to_markdown(report: dict) -> str:
             if len(values) > 8:
                 shown += f"; +{len(values) - 8} more"
             lines.append(f"| {_md_escape(rtype)} | {_md_escape(shown)} |")
-    secrets = []
+    secret_groups: dict[tuple, dict] = {}
     for host in report.get("hosts", []):
         for s in host.get("secrets", []):
-            secrets.append({"host": host.get("host"), **s})
+            key = (s.get("type", "?"), s.get("match", ""))
+            entry = secret_groups.setdefault(key, {"type": key[0], "match": key[1], "hosts": set(), "sources": []})
+            entry["hosts"].add(host.get("host", ""))
+            if len(entry["sources"]) < 3:
+                entry["sources"].append(s.get("source", ""))
+    secrets = sorted(secret_groups.values(), key=lambda x: -len(x["hosts"]))
     if secrets:
-        lines += ["", "## Secret-like findings", "", "| Host | Type | Match | Source |", "|---|---|---|---|"]
+        lines += ["", "## Secret-like findings", "", "| Type | Match | Hosts | Example source |", "|---|---|---:|---|"]
         for s in secrets[:100]:
             lines.append(
-                "| {host} | {type} | {match} | {source} |".format(
-                    host=_md_escape(s.get("host", "")),
+                "| {type} | {match} | {count} | {source} |".format(
                     type=_md_escape(s.get("type", "")),
                     match=_md_escape(s.get("match", "")),
-                    source=_md_escape(s.get("source", "")),
+                    count=len(s.get("hosts", set())),
+                    source=_md_escape((s.get("sources") or [""])[0]),
                 )
             )
     endpoints = []

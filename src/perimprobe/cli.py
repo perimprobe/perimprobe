@@ -68,6 +68,9 @@ def cmd_recon(args: argparse.Namespace) -> int:
     extra_hosts = []
     if args.hosts:
         extra_hosts = _read_hosts_file(args.hosts)
+    scope = []
+    if args.scope:
+        scope = _read_hosts_file(args.scope)
     recon = run_recon(
         args.domain,
         use_tools=not args.no_tools,
@@ -81,6 +84,7 @@ def cmd_recon(args: argparse.Namespace) -> int:
         nuclei=args.nuclei,
         port_scan=args.port_scan,
         dirsearch=args.dirsearch,
+        scope=scope,
     )
     recon["live_hosts"] = rank_hosts(recon.get("live_hosts", []))
     report = build_report(args.domain, recon)
@@ -131,6 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-crawl", action="store_true", help="Skip katana crawling of live hosts")
     p.add_argument("--crawl-hosts", type=int, default=5, help="Max live hosts to crawl with katana")
     p.add_argument("--hosts", help="File with extra subdomains/hosts to include (one per line)")
+    p.add_argument("--scope", help="File with in-scope domain suffixes (one per line); filters discovered hosts")
     p.add_argument("--nuclei", action="store_true", help="Run nuclei (medium+ severity) against live hosts; needs nuclei-templates")
     p.add_argument("--port-scan", action="store_true", help="Run naabu top-100 port scan on resolved IPs")
     p.add_argument("--dirsearch", action="store_true", help="Run dirsearch against the top 2 live hosts")

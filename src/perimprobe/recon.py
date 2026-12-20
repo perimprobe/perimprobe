@@ -246,6 +246,11 @@ def _interesting_path(url: str) -> str:
     return ""
 
 
+def _in_scope(host: str, scopes: Iterable[str]) -> bool:
+    host = host.lower().rstrip(".")
+    return any(host == s or host.endswith("." + s) for s in scopes)
+
+
 def mine_urls(urls: Iterable[str], *, max_urls: int = 5000) -> dict:
     params: dict[str, list[str]] = {}
     endpoints: set[str] = set()
@@ -543,6 +548,50 @@ def probe_host(host: str, *, timeout: int = DEFAULT_TIMEOUT) -> dict:
     if not result["urls"]:
         result["error"] = "no http/https response"
     return result
+
+
+HTTPX_PROBE_THRESHOLD = 150
+
+
+def _httpx_probe(hosts: list[str], *, timeout: int = 10,
+                 threads: int = DEFAULT_THREADS) -> set[str] | None:
+    if not _which("httpx") or len(hosts) < HTTPX_PROBE_THRESHOLD:
+        return None
+    fd, list_path = tempfile.mkstemp(prefix="perimprobe-httpx-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write("\n".join(hosts))
+        lines = _run(
+            ["httpx", "-l", list_path, "-silent", "-json", "-sc", "-title",
+             "-td", "-server", "-fr", "-timeout", str(timeout),
+             "-threads", str(min(threads * 4, 100)), "-rl", "400"],
+            timeout=600,
+        )
+    finally:
+        try:
+            os.unlink(list_path)
+        except OSError:
+            pass
+    live = set()
+    for line in lines:
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if d.get("failed"):
+            continue
+        code = d.get("status_code")
+        if not code:
+            continue
+        host = (d.get("host") or "").lower()
+        if not host:
+            try:
+                host = (urllib.parse.urlparse(d.get("url", "")).hostname or "").lower()
+            except Exception:
+                host = ""
+        if host:
+            live.add(host)
+    return live or None
 
 
 def probe_hosts(hosts: Iterable[str], *, timeout: int = DEFAULT_TIMEOUT, threads: int = DEFAULT_THREADS) -> list[dict]:
@@ -892,13 +941,25 @@ def run_recon(domain: str, *, use_tools: bool = True, timeout: int = DEFAULT_TIM
               threads: int = DEFAULT_THREADS, max_hosts: int = 250, enrich: bool = True,
               extra_hosts: Iterable[str] | None = None, crawl: bool = True,
               crawl_hosts: int = 5, nuclei: bool = False, port_scan: bool = False,
-              dirsearch: bool = False) -> dict:
+              dirsearch: bool = False, scope: Iterable[str] | None = None) -> dict:
     enum = discover_subdomains(domain, use_tools=use_tools, extra_hosts=extra_hosts)
+    if scope:
+        scopes = sorted({s.lower().strip().rstrip(".") for s in scope if s.strip()})
+        before = len(enum["subdomains"])
+        enum["subdomains"] = [h for h in enum["subdomains"] if _in_scope(h, scopes)]
+        enum["sources"]["scope_filter"] = before - len(enum["subdomains"])
     mining = mine_urls(enum.get("historical_urls", []))
     hosts = sorted(enum["subdomains"], key=lambda h: _host_priority(h, domain))[:max_hosts]
     resolved = resolve_hosts(hosts, threads=threads)
     resolvable = sorted(resolved)
-    live = probe_hosts(resolvable, timeout=timeout, threads=threads)
+    probe_set = resolvable
+    if len(resolvable) > HTTPX_PROBE_THRESHOLD:
+        fast_live = _httpx_probe(resolvable, timeout=min(timeout, 10), threads=threads)
+        if fast_live is not None:
+            probe_set = [h for h in resolvable if h in fast_live]
+            if not probe_set:
+                probe_set = resolvable[:max_hosts]
+    live = probe_hosts(probe_set, timeout=timeout, threads=threads)
     live = [h for h in live if h.get("urls")]
     for h in live:
         h["ips"] = resolved.get(h.get("host", ""), [])
