@@ -12,6 +12,7 @@ license = { text = "MIT" }
 authors = [{ name = "perimprobe" }]
 dependencies = [
   "requests>=2.31",
+  "dnspython>=2.4",
 ]
 
 [project.optional-dependencies]

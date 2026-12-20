@@ -12,7 +12,7 @@ Only run this against targets you are authorized to test.
 python3 -m pip install -e .
 ```
 
-Optional external recon tools are used when present on `PATH` (`subfinder`, `assetfinder`, `gau`, `waybackurls`). The built-in fallbacks still work without them. Built-in passive sources include crt.sh, HackerTarget, AlienVault OTX, and Anubis, plus `dig` for DNS records when available.
+Optional external recon tools are used when present on `PATH` (`subfinder`, `assetfinder`, `gau`, `waybackurls`). The built-in fallbacks still work without them. Built-in passive sources include crt.sh, HackerTarget, AlienVault OTX, and Anubis, plus `dnspython` for DNS records with a `dig` fallback. Set `PERIMPROBE_SUBLIST3R=1` to also run the local `~/tools/Sublist3r/sublist3r.py` clone through the project venv (it needs `dnspython`, which perimprobe now installs).
 
 ## Usage
 

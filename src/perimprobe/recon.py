@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import concurrent.futures
 import json
+import os
 import re
 import shutil
 import socket
 import subprocess
+import sys
+import tempfile
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import Iterable
@@ -169,6 +172,46 @@ def _anubis(domain: str, timeout: int = 20) -> set[str]:
         return set()
 
 
+def _sublist3r_script() -> str:
+    val = os.environ.get("PERIMPROBE_SUBLIST3R", "").strip()
+    if not val:
+        return ""
+    if val.lower() in {"1", "true", "yes", "on"}:
+        return os.path.expanduser("~/tools/Sublist3r/sublist3r.py")
+    return os.path.expanduser(val)
+
+
+def _sublist3r(domain: str, timeout: int = 180) -> set[str]:
+    script = _sublist3r_script()
+    if not script or not os.path.exists(script):
+        return set()
+    fd, out_path = tempfile.mkstemp(prefix="perimprobe-sublist3r-", suffix=".txt")
+    os.close(fd)
+    lines: list[str] = []
+    try:
+        subprocess.run(
+            [sys.executable, script, "-d", domain, "-o", out_path, "-n"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout,
+        )
+        with open(out_path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.read().splitlines()
+    except Exception:
+        lines = []
+    finally:
+        try:
+            os.unlink(out_path)
+        except OSError:
+            pass
+    hosts = set()
+    for line in lines:
+        host = line.strip().lower().lstrip("*.")
+        if host.endswith(domain):
+            hosts.add(host)
+    return hosts
+
+
 def _urls_to_hosts(urls: Iterable[str], domain: str) -> set[str]:
     hosts = set()
     for url in urls:
@@ -208,6 +251,11 @@ def discover_subdomains(domain: str, *, use_tools: bool = True, include_common: 
             found = {x.lower() for x in found if x.lower().endswith(domain)}
             subs.update(found)
             sources["assetfinder"] = len(found)
+        if _sublist3r_script():
+            found = _sublist3r(domain)
+            if found:
+                subs.update(found)
+                sources["sublist3r"] = len(found)
         if _which("gau"):
             found = _urls_to_hosts(_run(["gau", domain], timeout=120), domain)
             subs.update(found)
@@ -245,10 +293,49 @@ def resolve_hosts(hosts: Iterable[str], *, threads: int = DEFAULT_THREADS) -> di
     return resolved
 
 
-def dns_records(domain: str, *, timeout: int = 5) -> dict[str, list[str]]:
-    if not _which("dig"):
+def _dns_records_dnspython(domain: str, *, timeout: int = 5) -> dict[str, list[str]]:
+    try:
+        import dns.resolver
+    except Exception:
         return {}
     records: dict[str, list[str]] = {}
+    for key, rtype in {
+        "a": "A", "aaaa": "AAAA", "mx": "MX", "txt": "TXT",
+        "ns": "NS", "cname": "CNAME", "soa": "SOA",
+    }.items():
+        try:
+            answers = dns.resolver.resolve(domain, rtype, lifetime=timeout)
+        except Exception:
+            continue
+        values = []
+        for rdata in answers:
+            if rtype == "MX":
+                value = f"{rdata.preference} {rdata.exchange}".strip()
+            elif rtype == "SOA":
+                value = " ".join(str(x) for x in (
+                    rdata.mname, rdata.rname, rdata.serial, rdata.refresh,
+                    rdata.retry, rdata.expire, rdata.minimum,
+                ))
+            elif rtype == "TXT":
+                raw = getattr(rdata, "strings", None)
+                value = b"".join(raw).decode("utf-8", "replace") if raw else str(rdata)
+            else:
+                value = str(rdata)
+            value = re.sub(r"\s+", " ", value).strip().strip('"')
+            if not value.endswith(" ."):
+                value = value.rstrip(".")
+            if value:
+                values.append(value[:300])
+        if values:
+            records[key] = values[:50]
+    return records
+
+
+def dns_records(domain: str, *, timeout: int = 5) -> dict[str, list[str]]:
+    records = _dns_records_dnspython(domain, timeout=timeout)
+    if records or not _which("dig"):
+        return records
+    out: dict[str, list[str]] = {}
     for rtype in ("A", "AAAA", "MX", "TXT", "NS", "CNAME", "SOA"):
         lines = _run(
             ["dig", "+short", f"+time={timeout}", "+tries=1", rtype, domain],
@@ -260,8 +347,8 @@ def dns_records(domain: str, *, timeout: int = 5) -> dict[str, list[str]]:
             if value:
                 values.append(value[:300])
         if values:
-            records[rtype.lower()] = values[:50]
-    return records
+            out[rtype.lower()] = values[:50]
+    return out
 
 
 def _title(html: str) -> str:
