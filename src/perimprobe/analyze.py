@@ -76,6 +76,11 @@ def score_host(item: dict) -> dict:
         score += min(8, len(tech) * 2)
         reasons.append("tech: " + ", ".join(tech[:5]))
 
+    missing_security = primary.get("security_missing") or []
+    if missing_security:
+        score += min(3, len(missing_security))
+        reasons.append("missing security headers: " + ", ".join(missing_security[:4]))
+
     score += min(12, _host_score(host) * 3)
     if _host_score(host):
         reasons.append("interesting hostname")

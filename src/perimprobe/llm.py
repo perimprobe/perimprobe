@@ -29,6 +29,9 @@ def triage_report(report: dict, *, timeout: int = 120) -> dict[str, Any]:
             "reasons": h.get("reasons", []),
             "endpoints": (h.get("endpoints") or [])[:20],
             "secrets": h.get("secrets", [])[:10],
+            "security_missing": primary.get("security_missing", []),
+            "robots_disallow": len(((h.get("well_known") or {}).get("robots") or {}).get("disallow", [])),
+            "sitemap_urls": len((h.get("well_known") or {}).get("sitemap_urls", [])),
         })
     prompt = {
         "task": "Triage this authorized bug-bounty recon report. Rank the most promising hosts and endpoints, name likely bug classes to test first, and call out risky secret-like findings without inventing impact.",

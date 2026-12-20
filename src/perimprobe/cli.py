@@ -95,6 +95,13 @@ def cmd_version(args: argparse.Namespace) -> int:
     return 0
 
 
+def _normalize_argv(argv: list[str]) -> list[str]:
+    commands = {"recon", "report", "version", "-h", "--help"}
+    if argv and argv[0] not in commands and not argv[0].startswith("-"):
+        return ["recon", *argv]
+    return argv
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="perimprobe", description="Authorized external attack-surface recon CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -121,8 +128,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(_normalize_argv(list(argv)))
     return args.func(args)
 
 

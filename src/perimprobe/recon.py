@@ -44,6 +44,10 @@ SECRET_PATTERNS = [
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
     ("slack_token", re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b")),
     ("github_token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
+    ("stripe_key", re.compile(r"\b(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}\b")),
+    ("sendgrid_key", re.compile(r"\bSG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{16,}\b")),
+    ("twilio_key", re.compile(r"\bSK[0-9a-fA-F]{32}\b")),
+    ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
     ("private_key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----")),
     ("generic_secret", re.compile(
         r"(?i)\b(api[_-]?key|apikey|secret|token|password|passwd|access[_-]?key|"
@@ -65,6 +69,17 @@ SCRIPT_SRC_RE = re.compile(r"<script[^>]+src=[\"']([^\"']+)[\"']", re.I)
 LINK_HREF_RE = re.compile(r"<link[^>]+href=[\"']([^\"']+)[\"']", re.I)
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
 GENERATOR_RE = re.compile(r"<meta[^>]+name=[\"']generator[\"'][^>]+content=[\"']([^\"']+)", re.I)
+URL_ATTR_RE = re.compile(r"(?:href|src|action)=[\"']([^\"']+)[\"']", re.I)
+LOC_RE = re.compile(r"<loc>\s*([^<]+?)\s*</loc>", re.I)
+HTTP_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+SECURITY_HEADERS = (
+    "strict-transport-security",
+    "content-security-policy",
+    "x-frame-options",
+    "x-content-type-options",
+    "referrer-policy",
+    "permissions-policy",
+)
 
 
 def _which(name: str) -> str | None:
@@ -100,6 +115,60 @@ def _crtsh(domain: str, timeout: int = 25) -> set[str]:
     return out
 
 
+def _hackertarget(domain: str, timeout: int = 20) -> set[str]:
+    try:
+        r = requests.get(
+            "https://api.hackertarget.com/hostsearch/",
+            params={"q": domain},
+            timeout=timeout,
+            headers={"User-Agent": UA},
+        )
+        r.raise_for_status()
+        hosts = set()
+        for line in r.text.splitlines():
+            host = line.split(",", 1)[0].strip().lower().lstrip("*.")
+            if host.endswith(domain):
+                hosts.add(host)
+        return hosts
+    except Exception:
+        return set()
+
+
+def _otx(domain: str, timeout: int = 20) -> set[str]:
+    try:
+        r = requests.get(
+            f"https://otx.alienvault.com/api/v1/indicators/domain/{urllib.parse.quote(domain)}/passive_dns",
+            timeout=timeout,
+            headers={"User-Agent": UA},
+        )
+        r.raise_for_status()
+        data = r.json()
+        hosts = set()
+        for row in data.get("passive_dns", []):
+            host = str(row.get("hostname", "")).lower().lstrip("*.")
+            if host.endswith(domain):
+                hosts.add(host)
+        return hosts
+    except Exception:
+        return set()
+
+
+def _anubis(domain: str, timeout: int = 20) -> set[str]:
+    try:
+        r = requests.get(
+            f"https://jldc.me/anubis/subdomains/{urllib.parse.quote(domain)}",
+            timeout=timeout,
+            headers={"User-Agent": UA},
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, list):
+            return set()
+        return {str(x).lower().lstrip("*.") for x in data if str(x).lower().endswith(domain)}
+    except Exception:
+        return set()
+
+
 def _urls_to_hosts(urls: Iterable[str], domain: str) -> set[str]:
     hosts = set()
     for url in urls:
@@ -121,6 +190,12 @@ def discover_subdomains(domain: str, *, use_tools: bool = True, include_common: 
     if crt:
         subs.update(crt)
         sources["crt.sh"] = len(crt)
+
+    for name, func in (("hackertarget", _hackertarget), ("otx", _otx), ("anubis", _anubis)):
+        found = {x.lower() for x in func(domain) if x.lower().endswith(domain)}
+        if found:
+            subs.update(found)
+            sources[name] = len(found)
 
     if use_tools:
         if _which("subfinder"):
@@ -170,6 +245,25 @@ def resolve_hosts(hosts: Iterable[str], *, threads: int = DEFAULT_THREADS) -> di
     return resolved
 
 
+def dns_records(domain: str, *, timeout: int = 5) -> dict[str, list[str]]:
+    if not _which("dig"):
+        return {}
+    records: dict[str, list[str]] = {}
+    for rtype in ("A", "AAAA", "MX", "TXT", "NS", "CNAME", "SOA"):
+        lines = _run(
+            ["dig", "+short", f"+time={timeout}", "+tries=1", rtype, domain],
+            timeout=timeout + 3,
+        )
+        values = []
+        for line in lines:
+            value = re.sub(r"\s+", " ", line).strip().strip('"')
+            if value:
+                values.append(value[:300])
+        if values:
+            records[rtype.lower()] = values[:50]
+    return records
+
+
 def _title(html: str) -> str:
     m = TITLE_RE.search(html or "")
     if not m:
@@ -181,6 +275,10 @@ def _title(html: str) -> str:
 def _generator(html: str) -> str:
     m = GENERATOR_RE.search(html or "")
     return m.group(1).strip()[:120] if m else ""
+
+
+def _security_headers(headers) -> dict[str, bool]:
+    return {name: bool(headers.get(name)) for name in SECURITY_HEADERS}
 
 
 def _fetch(url: str, timeout: int, allow_redirects: bool = True) -> requests.Response | None:
@@ -204,6 +302,7 @@ def probe_host(host: str, *, timeout: int = DEFAULT_TIMEOUT) -> dict:
         if r is None:
             continue
         body = r.text[:1_000_000] if r.text else ""
+        security = _security_headers(r.headers)
         entry = {
             "url": url,
             "final_url": r.url,
@@ -214,6 +313,8 @@ def probe_host(host: str, *, timeout: int = DEFAULT_TIMEOUT) -> dict:
             "content_length": len(r.content or b""),
             "generator": _generator(body),
             "redirect": r.history[0].status_code if r.history else None,
+            "security": security,
+            "security_missing": [name for name, present in security.items() if not present],
         }
         result["urls"].append(entry)
         result["error"] = None
@@ -241,9 +342,12 @@ def _same_host(url: str, base_host: str) -> bool:
 def extract_links(html: str, base_url: str, *, same_host_only: bool = True) -> list[str]:
     base_host = urllib.parse.urlparse(base_url).hostname or ""
     links = set()
-    for pat in (SCRIPT_SRC_RE, LINK_HREF_RE):
+    for pat in (SCRIPT_SRC_RE, LINK_HREF_RE, URL_ATTR_RE):
         for m in pat.finditer(html or ""):
-            url = urllib.parse.urljoin(base_url, m.group(1))
+            url = urllib.parse.urldefrag(urllib.parse.urljoin(base_url, m.group(1))).url
+            parsed = urllib.parse.urlparse(url)
+            if parsed.scheme and parsed.scheme not in ("http", "https"):
+                continue
             if same_host_only and not _same_host(url, base_host):
                 continue
             links.add(url)
@@ -253,6 +357,70 @@ def extract_links(html: str, base_url: str, *, same_host_only: bool = True) -> l
 def _is_js(url: str) -> bool:
     path = urllib.parse.urlparse(url).path.lower()
     return path.endswith((".js", ".mjs", ".cjs")) or "javascript" in path
+
+
+def _origin(url: str) -> str:
+    p = urllib.parse.urlparse(url)
+    if p.scheme and p.netloc:
+        return f"{p.scheme}://{p.netloc}/"
+    return url
+
+
+def _parse_robots(text: str) -> dict[str, list[str]]:
+    out = {"disallow": [], "allow": [], "sitemaps": []}
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key = key.strip().lower()
+        value = value.strip()
+        if key in ("disallow", "allow") and value:
+            bucket = out[key]
+            if value not in bucket and len(bucket) < 150:
+                bucket.append(value[:300])
+        elif key == "sitemap" and value.startswith("http"):
+            if value not in out["sitemaps"] and len(out["sitemaps"]) < 50:
+                out["sitemaps"].append(value[:500])
+    return out
+
+
+def _parse_sitemap(text: str, base_url: str) -> set[str]:
+    base_host = urllib.parse.urlparse(base_url).hostname or ""
+    urls = set()
+    for match in LOC_RE.finditer(text or ""):
+        urls.add(urllib.parse.urljoin(base_url, match.group(1).strip()))
+    for match in HTTP_URL_RE.finditer(text or ""):
+        urls.add(match.group(0).rstrip("<>,.;"))
+    clean = set()
+    for url in urls:
+        url = urllib.parse.urldefrag(url).url
+        if _same_host(url, base_host):
+            clean.add(url)
+    return clean
+
+
+def _well_known(base_url: str, timeout: int) -> dict:
+    origin = _origin(base_url)
+    out = {
+        "robots": {"disallow": [], "allow": [], "sitemaps": []},
+        "sitemap_urls": [],
+        "security_txt": "",
+    }
+    sitemap_urls = set()
+    for path in ("/robots.txt", "/sitemap.xml", "/sitemap_index.xml", "/.well-known/security.txt"):
+        r = _fetch(f"{origin}{path.lstrip('/')}", timeout)
+        if r is None or r.status_code >= 400:
+            continue
+        text = r.text[:500_000] if r.text else ""
+        if path.endswith("robots.txt"):
+            out["robots"] = _parse_robots(text)
+        elif "sitemap" in path:
+            sitemap_urls.update(_parse_sitemap(text, base_url))
+        elif path.endswith("security.txt"):
+            out["security_txt"] = text[:2000]
+    out["sitemap_urls"] = sorted(sitemap_urls)[:200]
+    return out
 
 
 def _redact(value: str) -> str:
@@ -304,6 +472,7 @@ def enrich_live_hosts(live: list[dict], *, timeout: int = DEFAULT_TIMEOUT, max_j
         if page is None or page.status_code >= 400:
             return item
         html = page.text[:1_000_000]
+        item["well_known"] = _well_known(base["final_url"] or base["url"], timeout)
         links = extract_links(html, base["final_url"] or base["url"], same_host_only=True)
         js_urls = [u for u in links if _is_js(u)][:max_js_per_host]
         page_urls = [u for u in links if not _is_js(u)][:max_pages_per_host]
@@ -347,10 +516,12 @@ def run_recon(domain: str, *, use_tools: bool = True, timeout: int = DEFAULT_TIM
     live = [h for h in live if h.get("urls")]
     if enrich:
         live = enrich_live_hosts(live, timeout=timeout, threads=threads)
+    dns = dns_records(domain)
     return {
         "domain": domain,
         "generated_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
         "enum": enum,
+        "dns": dns,
         "resolved_count": len(resolved),
         "live_hosts": live,
     }

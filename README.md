@@ -12,12 +12,12 @@ Only run this against targets you are authorized to test.
 python3 -m pip install -e .
 ```
 
-Optional external recon tools are used when present on `PATH` (`subfinder`, `assetfinder`, `gau`, `waybackurls`). The built-in fallbacks still work without them.
+Optional external recon tools are used when present on `PATH` (`subfinder`, `assetfinder`, `gau`, `waybackurls`). The built-in fallbacks still work without them. Built-in passive sources include crt.sh, HackerTarget, AlienVault OTX, and Anubis, plus `dig` for DNS records when available.
 
 ## Usage
 
 ```bash
-perimprobe recon example.com --output report.json --markdown report.md
+perimprobe example.com --output report.json --markdown report.md
 perimprobe recon example.com --llm --markdown report.md
 perimprobe report report.json --markdown report.md
 ```
@@ -42,7 +42,7 @@ perimprobe recon example.com --llm
 
 ## Output
 
-The JSON report contains the discovered subdomains, resolved/live hosts, extracted endpoints, secret-like findings, and per-host scores. The Markdown report is a compact human-readable summary for triage.
+The JSON report contains the discovered subdomains, DNS records, resolved/live hosts, extracted endpoints, secret-like findings, security-header gaps, robots/sitemap/security.txt data, and per-host scores. The Markdown report is a compact human-readable summary for triage.
 
 ## Status
 
