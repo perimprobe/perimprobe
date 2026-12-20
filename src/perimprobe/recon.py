@@ -945,8 +945,11 @@ def run_recon(domain: str, *, use_tools: bool = True, timeout: int = DEFAULT_TIM
     enum = discover_subdomains(domain, use_tools=use_tools, extra_hosts=extra_hosts)
     if scope:
         scopes = sorted({s.lower().strip().rstrip(".") for s in scope if s.strip()})
+        explicit = {h.lower().strip().lstrip("*.") for h in (extra_hosts or []) if h.strip()}
         before = len(enum["subdomains"])
-        enum["subdomains"] = [h for h in enum["subdomains"] if _in_scope(h, scopes)]
+        enum["subdomains"] = [
+            h for h in enum["subdomains"] if _in_scope(h, scopes) or h in explicit
+        ]
         enum["sources"]["scope_filter"] = before - len(enum["subdomains"])
     mining = mine_urls(enum.get("historical_urls", []))
     hosts = sorted(enum["subdomains"], key=lambda h: _host_priority(h, domain))[:max_hosts]
