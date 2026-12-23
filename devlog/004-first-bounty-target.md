@@ -26,4 +26,4 @@ The full JSON and Markdown reports are in `/tmp` on my machine, not published, s
 
 Still 10/10 tests. Commits `f8cc4f5` (httpx pre-filter, `--scope`, secret aggregation) and `c5c22c4` (this devlog) are pushed.
 
-Next: pick a program Theo is actually enrolled in, or keep Shopify for a deeper pass with his say-so on how aggressive to go.
+Next: pick a program I'm actually enrolled in, or keep Shopify for a deeper pass and decide how aggressive to go.
